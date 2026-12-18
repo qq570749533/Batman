@@ -1,0 +1,9 @@
+Package: daniel.batman
+Name: Batman (roothide)
+Description: 显示更多电池信息
+Maintainer: daniel
+Author: daniel
+Section: Tweaks
+Depends: mobilesubstrate
+Architecture: iphoneos-arm64e
+Version: 0.0.2-1+debug
