@@ -2,11 +2,22 @@ name: Build Batman
 
 on:
   push:
+    branches: [main, master]
+  pull_request:
   workflow_dispatch:
+
+# 同一分支连续推送时取消上一轮，避免排队堆积
+concurrency:
+  group: batman-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+
     steps:
       - uses: actions/checkout@v4
 
@@ -18,7 +29,7 @@ jobs:
 
       - name: 准备 Theos
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
           # 只取 16.5 这一个 SDK，避免整仓几百 MB
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
           git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
@@ -26,7 +37,7 @@ jobs:
           cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
           ls "$HOME/theos/sdks"
 
-      - name: 编译打包
+      - name: 编译
         run: |
           make clean || true
           make package FINALPACKAGE=1
@@ -39,24 +50,46 @@ jobs:
           codesign -f -s - --digest-algorithm sha256 -i Batman.dylib "$DYLIB"
           codesign -dv --verbose=2 "$DYLIB" 2>&1 | head -12
 
-      - name: 校验架构
+      - name: 校验架构与签名体积
         run: |
           DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
           python3 - "$DYLIB" <<'PY'
           import struct, sys
-          d = open(sys.argv[1], 'rb').read()
+          path = sys.argv[1]
+          d = open(path, 'rb').read()
           magic, cputype, cpusubtype = struct.unpack('<Iii', d[:12])
-          print('magic 0x%x cputype 0x%x cpusubtype 0x%x' % (magic, cputype & 0xffffffff, cpusubtype & 0xffffffff))
+          ncmds = struct.unpack('<I', d[16:20])[0]
+          print('magic 0x%x cputype 0x%x cpusubtype 0x%08x size %d'
+                % (magic, cputype & 0xffffffff, cpusubtype & 0xffffffff, len(d)))
           assert cputype & 0xffffffff == 0x100000c, 'not arm64e'
-          print('arm64e OK')
+          assert cpusubtype & 0xffffffff == 0x80000002, 'not new arm64e ABI'
+
+          off, sig = 32, None
+          for _ in range(ncmds):
+              cmd, size = struct.unpack('<II', d[off:off + 8])
+              if cmd == 0x1d:
+                  sig = struct.unpack('<II', d[off + 8:off + 16])
+              off += size
+          assert sig, 'missing LC_CODE_SIGNATURE'
+          # 签名区过大通常意味着打包时塞了无效填充
+          assert sig[1] < 4096, 'signature bloat: %d bytes' % sig[1]
+          print('arm64e (new ABI) OK, signature %d bytes' % sig[1])
           PY
 
-      - name: 用 xz -9 重新压缩
+      - name: 重打包（xz -9，root:root，Installed-Size 按实际值）
         run: |
           DEB=$(ls packages/*.deb | head -1)
+          INSTALLED=$(du -sk .theos/_ | awk '{print $1}')
+          CONTROL=.theos/_/DEBIAN/control
+          if ! grep -q '^Installed-Size:' "$CONTROL"; then
+            printf 'Installed-Size: %s\n' "$INSTALLED" >> "$CONTROL"
+          else
+            sed -i.bak "s/^Installed-Size:.*/Installed-Size: $INSTALLED/" "$CONTROL" && rm -f "$CONTROL.bak"
+          fi
           # --root-owner-group：包内文件记成 root:root，而不是 runner:staff
           dpkg-deb --root-owner-group -Zxz -z9 -b .theos/_ "${DEB%.deb}-xz.deb"
           rm -f "$DEB"
+          dpkg-deb -I "${DEB%.deb}-xz.deb"
           dpkg-deb -c "${DEB%.deb}-xz.deb"
           ls -la packages/
 

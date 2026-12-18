@@ -4,7 +4,7 @@
 
 - 包名：`daniel.batman`
 - 注入进程：`Preferences`（过滤器 `com.apple.Preferences`）
-- 架构：`arm64e`（roothide / rootless）
+- 架构：`arm64e` 新 ABI（`cpusubtype 0x80000002`，不需要 Legacy arm64e Support）
 - 最低系统：iOS 15.0
 
 ## 功能
@@ -33,11 +33,23 @@ hook 文本 / 标题 / 按钮 / 导航项 / 弹窗，仅在电池用量控制器
 | Hide Daemons | 隐藏守护进程 |
 | of Battery | 的电量 |
 
-## 文件
+## 源码结构
 
-- `Batman.m`：单 dylib 实现，纯 Objective-C runtime，不链 CydiaSubstrate / libsubstrate，无探针日志、无常驻定时器。
-- `Batman.plist`：MobileSubstrate 注入过滤器。
-- `control`：deb 元数据。
+纯 Objective-C runtime 实现，不链 CydiaSubstrate / libsubstrate，无探针日志、无常驻定时器。
+
+| 文件 | 职责 |
+|---|---|
+| `src/BatmanMain.m` | 入口：装钩子、监听 `BatteryUsageUI.bundle` 加载、起有限次兜底扫描 |
+| `src/BatmanUnlock.m` | 本体：`BatteryUIController` 四个方法的 runtime 替换 |
+| `src/BatmanL10n.m` | 定向汉化：UIKit setter 钩子 + 视图树兜底扫描 + 弹窗翻译 |
+| `src/BatmanShared.h` | 三个模块之间的接口声明 |
+| `Batman.plist` | MobileSubstrate 注入过滤器（仅 `com.apple.Preferences`） |
+| `control` | deb 元数据 |
+
+### 性能相关的两处取舍
+
+- **"是否在电池用量页"的判断带 150ms 缓存**：`setText:` 是 UIKit 最热的写入路径之一，滚动时每秒上千次；每次都遍历窗口控制器树会直接拖慢列表。缓存后同一时刻只付一次遍历代价，页面切换的感知延迟远小于 150ms。
+- **兜底扫描只做有限次**：首次提前到 0.05s 以缩短英文闪现窗口，之后 0.2 / 0.5 / 1.2 / 3.0s 各一次即止，不挂常驻定时器；进入页面时对该控制器额外补扫一轮。
 
 ## 编译
 

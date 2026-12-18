@@ -6,4 +6,4 @@ Author: daniel
 Section: Tweaks
 Depends: mobilesubstrate
 Architecture: iphoneos-arm64e
-Version: 0.0.2-1+debug
+Version: 0.0.2-2

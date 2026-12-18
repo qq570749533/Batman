@@ -1,0 +1,337 @@
+//
+//  定向汉化：只在电池用量页（BatteryUsageController）层级内替换文案
+//
+//  设计取舍：
+//  - 走 UIKit setter 钩子而不是遍历视图树，页面渲染时文案就已经是中文，不出现英文闪现；
+//  - 每次写入都要判断"是否在电池用量页"，因此判断结果做了短时缓存（见 IsOnTargetView）；
+//  - 兜底扫描只覆盖异步填充的少数文案，次数有限，不做常驻定时器。
+//
+#import "BatmanShared.h"
+#import <objc/runtime.h>
+
+static NSString *const kBatteryUsageControllerName = @"BatteryUIController";
+
+// 常用类引用只取一次，避免高频 setter 路径反复 objc_getClass
+static Class gLabelClass;
+static Class gButtonClass;
+static Class gBarItemClass;
+static Class gViewControllerClass;
+
+void BML10nCacheClasses(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gLabelClass         = objc_getClass("UILabel");
+        gButtonClass        = objc_getClass("UIButton");
+        gBarItemClass       = objc_getClass("UIBarButtonItem");
+        gViewControllerClass = objc_getClass("UIViewController");
+    });
+}
+
+static NSDictionary<NSString *, NSString *> *ZhMap(void)
+{
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"Active Usage":     @"前台使用",
+            @"Background Usage": @"后台使用",
+            @"BATTERY LEVEL":    @"电池电量",
+            @"Hide Daemons":     @"隐藏守护进程",
+            @"Total Drain":      @"电池用量",
+        };
+    });
+    return map;
+}
+
+static NSString *Trimmed(NSString *s)
+{
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static NSString *LocalizedText(NSString *s)
+{
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return s;
+
+    NSString *trimmed = Trimmed(s);
+    NSString *hit = ZhMap()[trimmed];
+    if (hit) return hit;
+
+    // 形如 “23% of Battery”：保留百分比，只把 “of Battery” 译作 “的电量”
+    if ([trimmed containsString:@"of Battery"]) {
+        return [trimmed stringByReplacingOccurrencesOfString:@"of Battery" withString:@"的电量"];
+    }
+    return s;
+}
+
+static BOOL ClassIsBatteryUsageController(NSString *className)
+{
+    return [className isEqualToString:kBatteryUsageControllerName];
+}
+
+// 沿 parentViewController 链向上，判断该控制器是否属于电池用量页
+static BOOL IsInBatteryUsageChain(UIViewController *vc)
+{
+    @try {
+        NSMutableSet *seen = [NSMutableSet set];
+        while (vc && ![seen containsObject:vc]) {
+            [seen addObject:vc];
+            if (ClassIsBatteryUsageController(NSStringFromClass([vc class]))) return YES;
+            UIViewController *parent = [vc parentViewController];
+            if (!parent) break;
+            vc = parent;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+// 沿 responder 链找 view 所属控制器
+static UIViewController *OwningViewController(id view)
+{
+    @try {
+        id responder = view;
+        while (responder) {
+            if (gViewControllerClass && [responder isKindOfClass:gViewControllerClass]) {
+                return (UIViewController *)responder;
+            }
+            responder = [responder nextResponder];
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+// 收集窗口层级内全部控制器（弹窗、子控制器、导航栈顶与可见控制器）
+static void CollectViewControllers(id vc, NSMutableSet *out)
+{
+    if (!vc) return;
+    @try {
+        if (!(gViewControllerClass && [vc isKindOfClass:gViewControllerClass])) return;
+        if ([out containsObject:vc]) return;
+        [out addObject:vc];
+
+        if ([vc respondsToSelector:@selector(presentedViewController)]) {
+            CollectViewControllers([vc presentedViewController], out);
+        }
+        if ([vc respondsToSelector:@selector(childViewControllers)]) {
+            for (id child in [vc childViewControllers]) CollectViewControllers(child, out);
+        }
+        if ([vc respondsToSelector:@selector(viewControllers)]) {
+            for (id child in [vc viewControllers]) CollectViewControllers(child, out);
+        }
+        if ([vc respondsToSelector:@selector(topViewController)]) {
+            CollectViewControllers([vc topViewController], out);
+        }
+        if ([vc respondsToSelector:@selector(visibleViewController)]) {
+            CollectViewControllers([vc visibleViewController], out);
+        }
+    } @catch (NSException *e) {}
+}
+
+// 电池用量控制器当前是否在窗口层级中（电池页压在导航栈里也算）
+static BOOL BatteryUsageControllerVisible(void)
+{
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        UIWindow *window = nil;
+        for (UIWindow *candidate in app.windows) {
+            if (candidate.isKeyWindow) { window = candidate; break; }
+        }
+        if (!window) window = app.keyWindow;
+        if (!window) return NO;
+
+        NSMutableSet *controllers = [NSMutableSet set];
+        CollectViewControllers(window.rootViewController, controllers);
+        for (UIViewController *vc in controllers) {
+            if (ClassIsBatteryUsageController(NSStringFromClass([vc class]))) return YES;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+static BOOL IsOnTargetViewUncached(id view)
+{
+    return IsInBatteryUsageChain(OwningViewController(view)) || BatteryUsageControllerVisible();
+}
+
+// setText: 是 UIKit 里最热的写入路径之一，每次调用都遍历窗口控制器树会拖慢列表滚动。
+// 这里把"当前是否在电池用量页"缓存 150ms：页面切换的感知延迟远小于这个间隔，
+// 而滚动过程中成千上万次 setText 只付出一次遍历的代价。
+static BOOL IsOnTargetView(id view)
+{
+    static BOOL cachedAnswer;
+    static CFAbsoluteTime cachedAt;
+    static BOOL refreshing;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - cachedAt < 0.15) return cachedAnswer;
+    if (refreshing) return cachedAnswer;   // 遍历过程中被重入，先返回上一次结论
+
+    refreshing = YES;
+    cachedAnswer = IsOnTargetViewUncached(view);
+    cachedAt = CFAbsoluteTimeGetCurrent();
+    refreshing = NO;
+    return cachedAnswer;
+}
+
+static NSString *LocalizedTextForView(id view, NSString *text)
+{
+    return IsOnTargetView(view) ? LocalizedText(text) : text;
+}
+
+// 视图树兜底扫描：覆盖异步填充、绕过 setter 的文案
+static void ScanViewsForLocalization(UIView *view)
+{
+    @try {
+        for (UIView *subview in view.subviews) {
+            @try {
+                if (gLabelClass && [subview isKindOfClass:gLabelClass]) {
+                    UILabel *label = (UILabel *)subview;
+                    NSString *original = label.text;
+                    NSString *localized = LocalizedText(original);
+                    if (original.length && ![localized isEqualToString:original]) label.text = localized;
+                }
+                else if (gButtonClass && [subview isKindOfClass:gButtonClass]) {
+                    UIButton *button = (UIButton *)subview;
+                    NSString *original = [button titleForState:UIControlStateNormal];
+                    NSString *localized = LocalizedText(original);
+                    if (original.length && ![localized isEqualToString:original]) {
+                        [button setTitle:localized forState:UIControlStateNormal];
+                    }
+                }
+            } @catch (NSException *e) {}
+            ScanViewsForLocalization(subview);
+        }
+    } @catch (NSException *e) {}
+}
+
+static void ScanVisibleWindowTrees(void)
+{
+    @try {
+        if (!BatteryUsageControllerVisible()) return;
+        UIApplication *app = [UIApplication sharedApplication];
+        for (UIWindow *window in app.windows) {
+            UIViewController *vc = window.rootViewController;
+            while (vc && vc.presentedViewController) vc = vc.presentedViewController;
+            if (vc && [vc respondsToSelector:@selector(view)]) ScanViewsForLocalization(vc.view);
+        }
+    } @catch (NSException *e) {}
+}
+
+// 电池用量页出现后，对该控制器自身的视图树补扫若干次（覆盖异步填充的文案）
+static void RescanTargetController(UIViewController *vc)
+{
+    @try {
+        if (!vc || !ClassIsBatteryUsageController(NSStringFromClass([vc class]))) return;
+        static const double delays[] = {0.05, 0.15, 0.4, 1.0, 2.5};
+        for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    if ([vc respondsToSelector:@selector(view)]) ScanViewsForLocalization(vc.view);
+                } @catch (NSException *e) {}
+            });
+        }
+    } @catch (NSException *e) {}
+}
+
+void BML10nScheduleRescans(void)
+{
+    // 首次尽量提前，缩短英文闪现窗口；之后逐步拉长间隔，只做有限次。
+    // 这里不再叠加以往"init 里一组 + 每个页面一组"的两份表，避免同一轮页面重复扫描。
+    static const double delays[] = {0.05, 0.2, 0.5, 1.2, 3.0};
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ ScanVisibleWindowTrees(); });
+    }
+}
+
+// 弹窗只在由电池用量页弹出时才翻译标题/正文
+static void TranslateAlertIfNeeded(UIViewController *presentingVC, id alert)
+{
+    @try {
+        Class alertClass = NSClassFromString(@"UIAlertController");
+        if (!alertClass || ![alert isKindOfClass:alertClass]) return;
+        if (!IsInBatteryUsageChain(presentingVC) && !BatteryUsageControllerVisible()) return;
+
+        NSString *title = [alert valueForKey:@"title"];
+        NSString *message = [alert valueForKey:@"message"];
+        NSString *localizedTitle = LocalizedText(title);
+        NSString *localizedMessage = LocalizedText(message);
+
+        if (title && localizedTitle && ![localizedTitle isEqualToString:title]) {
+            [alert setValue:localizedTitle forKey:@"title"];
+        }
+        if (message && localizedMessage && ![localizedMessage isEqualToString:message]) {
+            [alert setValue:localizedMessage forKey:@"message"];
+        }
+    } @catch (NSException *e) {}
+}
+
+void BML10nInstallHooks(void)
+{
+    @try {
+        // UILabel.text
+        Method setText = class_getInstanceMethod(gLabelClass, @selector(setText:));
+        if (setText) {
+            IMP original = method_getImplementation(setText);
+            method_setImplementation(setText, imp_implementationWithBlock(^(id self, NSString *text) {
+                ((void (*)(id, SEL, NSString *))original)(self, @selector(setText:), LocalizedTextForView(self, text));
+            }));
+        }
+
+        // UILabel.attributedText（保留原有属性，只替换纯文本内容）
+        Method setAttributedText = class_getInstanceMethod(gLabelClass, @selector(setAttributedText:));
+        if (setAttributedText) {
+            IMP original = method_getImplementation(setAttributedText);
+            method_setImplementation(setAttributedText, imp_implementationWithBlock(^(id self, NSAttributedString *attributed) {
+                NSString *plain = [attributed string];
+                NSString *localized = LocalizedTextForView(self, plain ?: @"");
+                if (attributed && plain && ![localized isEqualToString:plain]) {
+                    NSMutableAttributedString *mutable = [attributed mutableCopy];
+                    [mutable replaceCharactersInRange:NSMakeRange(0, [mutable length]) withString:localized];
+                    ((void (*)(id, SEL, id))original)(self, @selector(setAttributedText:), mutable);
+                    return;
+                }
+                ((void (*)(id, SEL, id))original)(self, @selector(setAttributedText:), attributed);
+            }));
+        }
+
+        // UIButton 标题
+        Method setTitleForState = class_getInstanceMethod(gButtonClass, @selector(setTitle:forState:));
+        if (setTitleForState) {
+            IMP original = method_getImplementation(setTitleForState);
+            method_setImplementation(setTitleForState, imp_implementationWithBlock(^(id self, NSString *title, NSUInteger state) {
+                ((void (*)(id, SEL, NSString *, NSUInteger))original)(self, @selector(setTitle:forState:), LocalizedTextForView(self, title), state);
+            }));
+        }
+
+        // 导航栏按钮标题
+        Method setBarItemTitle = class_getInstanceMethod(gBarItemClass, @selector(setTitle:));
+        if (setBarItemTitle) {
+            IMP original = method_getImplementation(setBarItemTitle);
+            method_setImplementation(setBarItemTitle, imp_implementationWithBlock(^(id self, NSString *title) {
+                ((void (*)(id, SEL, NSString *))original)(self, @selector(setTitle:), LocalizedTextForView(self, title));
+            }));
+        }
+
+        // 弹窗
+        Method present = class_getInstanceMethod(gViewControllerClass, @selector(presentViewController:animated:completion:));
+        if (present) {
+            IMP original = method_getImplementation(present);
+            method_setImplementation(present, imp_implementationWithBlock(^(id self, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+                @try { TranslateAlertIfNeeded(self, vc); } @catch (NSException *e) {}
+                ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))original)(self, @selector(presentViewController:animated:completion:), vc, animated, completion);
+            }));
+        }
+
+        // 页面出现后补扫
+        Method viewDidAppear = class_getInstanceMethod(gViewControllerClass, @selector(viewDidAppear:));
+        if (viewDidAppear) {
+            IMP original = method_getImplementation(viewDidAppear);
+            method_setImplementation(viewDidAppear, imp_implementationWithBlock(^(id self, BOOL animated) {
+                ((void (*)(id, SEL, BOOL))original)(self, @selector(viewDidAppear:), animated);
+                @try { RescanTargetController(self); } @catch (NSException *e) {}
+            }));
+        }
+    } @catch (NSException *e) {}
+}

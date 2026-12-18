@@ -5,16 +5,20 @@ INSTALL_TARGET_PROCESSES = Preferences
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = Batman
-Batman_FILES = Batman.m
+
+# 本体解锁（BatmanUnlock.m）与定向汉化（BatmanL10n.m）拆开，入口只负责编排
+Batman_FILES = src/BatmanMain.m src/BatmanUnlock.m src/BatmanL10n.m
 Batman_FRAMEWORKS = Foundation UIKit
-Batman_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-incompatible-pointer-types -Wno-unused-variable -Wno-unused-function -Wno-nullability-completeness -Wno-int-conversion
+Batman_CFLAGS = -fobjc-arc -Isrc -Wno-deprecated-declarations -Wno-nullability-completeness
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-# roothide 口径：control 架构字段固定 iphoneos-arm64e
+# control 里已写死 Architecture，这里保证被 theos 重写后仍是 iphoneos-arm64e
+# （sed -i.bak 兼容 Linux 与 macOS，不再依赖 BSD 的 sed -i ''）
 before-package::
 	@if [ -f "$(THEOS_STAGING_DIR)/DEBIAN/control" ]; then \
-		sed -i '' 's/^Architecture:.*/Architecture: iphoneos-arm64e/' "$(THEOS_STAGING_DIR)/DEBIAN/control"; \
+		sed -i.bak 's/^Architecture:.*/Architecture: iphoneos-arm64e/' "$(THEOS_STAGING_DIR)/DEBIAN/control"; \
+		rm -f "$(THEOS_STAGING_DIR)/DEBIAN/control.bak"; \
 	fi
 
 after-install::
