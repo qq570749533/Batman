@@ -42,13 +42,12 @@ jobs:
           make clean || true
           make package FINALPACKAGE=1
 
-      - name: 规范签名（SHA256 ad-hoc）
+      - name: 规范签名（ad-hoc，重建签名区）
         run: |
           DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
-          # Theos 的 ldid -S 出的是 SHA1，identifier 还会带 .unsigned 后缀
-          # 换成 Apple codesign 的 ad-hoc SHA256，identifier 回归 Batman.dylib
-          codesign -f -s - --digest-algorithm sha256 -i Batman.dylib "$DYLIB"
-          codesign -dv --verbose=2 "$DYLIB" 2>&1 | head -12
+          # Theos 出的 dylib 里 LC_CODE_SIGNATURE 常带大块预留填充（实测 18768 字节，
+          # 实际 superblob 不到 1KB）。ldid -S 会整段重建，压到 1KB 以内。
+          ldid -S "$DYLIB"
 
       - name: 校验架构与签名体积
         run: |
