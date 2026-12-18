@@ -7,7 +7,6 @@
 //  - 兜底扫描只覆盖异步填充的少数文案，次数有限，不做常驻定时器。
 //
 #import "BatmanShared.h"
-#import <objc/runtime.h>
 
 static NSString *const kBatteryUsageControllerName = @"BatteryUIController";
 

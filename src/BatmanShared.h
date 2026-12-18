@@ -6,6 +6,8 @@
 //
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 /// 本体：放开电池用量页的内部条目（BatteryUIController 上的四个开关）
 void BMUnlockInstallHooks(void);

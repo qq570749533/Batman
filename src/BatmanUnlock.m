@@ -5,7 +5,6 @@
 //  避免在 roothide 环境里引入额外的注入依赖。
 //
 #import "BatmanShared.h"
-#import <objc/runtime.h>
 
 static int  imp_BUI_MODE(id self, SEL _cmd)           { return 3; }
 static BOOL imp_showRootNodes(id self, SEL _cmd)       { return YES; }
