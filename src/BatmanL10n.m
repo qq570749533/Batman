@@ -10,6 +10,20 @@
 
 static NSString *const kBatteryUsageControllerName = @"BatteryUIController";
 
+// 目标控制器所在 bundle 是否已加载（类已注册）。
+// 未加载 = 电池页还没进过，此时所有 setter 直接放行，不做 VC 链 / 全窗口 VC 树收集；
+// 类一旦注册进程内不反注册，YES 后永久缓存。NO 不缓存，便于 bundle 稍后加载后重新判定。
+static BOOL BMTargetLoaded(void)
+{
+    static BOOL loaded = NO;
+    if (loaded) return YES;
+    if (objc_getClass([kBatteryUsageControllerName UTF8String]) != nil) {
+        loaded = YES;
+        return YES;
+    }
+    return NO;
+}
+
 // 常用类引用只取一次，避免高频 setter 路径反复 objc_getClass
 static Class gLabelClass;
 static Class gButtonClass;
@@ -129,6 +143,7 @@ static void CollectViewControllers(id vc, NSMutableSet *out)
 // 电池用量控制器当前是否在窗口层级中（电池页压在导航栈里也算）
 static BOOL BatteryUsageControllerVisible(void)
 {
+    if (!BMTargetLoaded()) return NO;
     @try {
         UIApplication *app = [UIApplication sharedApplication];
         UIWindow *window = nil;
@@ -149,6 +164,7 @@ static BOOL BatteryUsageControllerVisible(void)
 
 static BOOL IsOnTargetViewUncached(id view)
 {
+    if (!BMTargetLoaded()) return NO;
     return IsInBatteryUsageChain(OwningViewController(view)) || BatteryUsageControllerVisible();
 }
 
