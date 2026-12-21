@@ -245,10 +245,16 @@ void BML10nScheduleRescans(void)
 }
 
 // 弹窗只在由电池用量页弹出时才翻译标题/正文
+static Class BatmanAlertControllerClass(void) {
+    static Class cls;
+    if (!cls) cls = NSClassFromString(@"UIAlertController");
+    return cls;
+}
+
 static void TranslateAlertIfNeeded(UIViewController *presentingVC, id alert)
 {
     @try {
-        Class alertClass = NSClassFromString(@"UIAlertController");
+        Class alertClass = BatmanAlertControllerClass();
         if (!alertClass || ![alert isKindOfClass:alertClass]) return;
         if (!IsInBatteryUsageChain(presentingVC) && !BatteryUsageControllerVisible()) return;
 
