@@ -221,12 +221,14 @@ static void RescanTargetController(UIViewController *vc)
 {
     @try {
         if (!vc || !ClassIsBatteryUsageController(NSStringFromClass([vc class]))) return;
+        __weak UIViewController *weakVC = vc;
         static const double delays[] = {0.05, 0.15, 0.4, 1.0, 2.5};
         for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 @try {
-                    if ([vc respondsToSelector:@selector(view)]) ScanViewsForLocalization(vc.view);
+                    UIViewController *strongVC = weakVC;
+                    if (strongVC && [strongVC respondsToSelector:@selector(view)]) ScanViewsForLocalization(strongVC.view);
                 } @catch (NSException *e) {}
             });
         }
