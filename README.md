@@ -33,6 +33,8 @@ hook 文本 / 标题 / 按钮 / 导航项 / 弹窗，仅在电池用量控制器
 | Hide Daemons | 隐藏守护进程 |
 | of Battery | 的电量 |
 
+`setAttributedText:` 先检测 `NSTextAttachment`，带附件的属性串整串跳过、原样转发，避免替换正文把图标/徽标抹掉导致该行空白。
+
 ## 源码结构
 
 纯 Objective-C runtime 实现，不链 CydiaSubstrate / libsubstrate，无探针日志、无常驻定时器。

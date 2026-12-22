@@ -193,6 +193,19 @@ static NSString *LocalizedTextForView(id view, NSString *text)
     return IsOnTargetView(view) ? LocalizedText(text) : text;
 }
 
+// 属性串里带附件（图标/徽标/缩略图）时整串不碰：替换正文会把附件一起抹掉，表现就是该行空白。
+static BOOL HasAttachment(NSAttributedString *t) {
+    if (![t isKindOfClass:[NSAttributedString class]] || t.length == 0) return NO;
+    __block BOOL found = NO;
+    [t enumerateAttribute:NSAttachmentAttributeName
+                  inRange:NSMakeRange(0, t.length)
+                  options:0
+               usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if (value) { found = YES; *stop = YES; }
+    }];
+    return found;
+}
+
 // 视图树兜底扫描：覆盖异步填充、绕过 setter 的文案
 static void ScanViewsForLocalization(UIView *view)
 {
@@ -307,6 +320,11 @@ void BML10nInstallHooks(void)
         if (setAttributedText) {
             IMP original = method_getImplementation(setAttributedText);
             method_setImplementation(setAttributedText, imp_implementationWithBlock(^(id self, NSAttributedString *attributed) {
+                // 带附件的属性串整串跳过，避免替换正文把图标/徽标抹掉导致该行空白。
+                if (HasAttachment(attributed)) {
+                    ((void (*)(id, SEL, id))original)(self, @selector(setAttributedText:), attributed);
+                    return;
+                }
                 NSString *plain = [attributed string];
                 NSString *localized = LocalizedTextForView(self, plain ?: @"");
                 if (attributed && plain && ![localized isEqualToString:plain]) {
