@@ -66,24 +66,12 @@ static NSString *LocalizedText(NSString *s)
 {
     if (![s isKindOfClass:[NSString class]] || s.length == 0) return s;
 
-    // 精确字典直查前置（词表最长键 "Background Usage" 16 字符）；
-    // 只有首尾确有空白时才分配裁剪串，普通文案零分配。
-    NSString *hit = ZhMap()[s];
+    NSString *trimmed = Trimmed(s);
+    NSString *hit = ZhMap()[trimmed];
     if (hit) return hit;
 
-    NSString *trimmed = s;
-    static NSCharacterSet *wsSet;
-    if (!wsSet) wsSet = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    if ([wsSet characterIsMember:[s characterAtIndex:0]] ||
-        [wsSet characterIsMember:[s characterAtIndex:s.length - 1]]) {
-        trimmed = Trimmed(s);
-        hit = ZhMap()[trimmed];
-        if (hit) return hit;
-    }
-
-    // 形如 “23% of Battery”：保留百分比，只把 “of Battery” 译作 “的电量”。
-    // 先用长度快筛（"of Battery" 本身 10 字符），短串不做子串扫描。
-    if (trimmed.length >= 10 && [trimmed containsString:@"of Battery"]) {
+    // 形如 “23% of Battery”：保留百分比，只把 “of Battery” 译作 “的电量”
+    if ([trimmed containsString:@"of Battery"]) {
         return [trimmed stringByReplacingOccurrencesOfString:@"of Battery" withString:@"的电量"];
     }
     return s;
@@ -202,11 +190,7 @@ static BOOL IsOnTargetView(id view)
 
 static NSString *LocalizedTextForView(id view, NSString *text)
 {
-    // 文本命中前置：词表只有 5 条 + 一种百分比句式，未命中（绝大多数 setter）
-    // 直接放行，零 responder/VC 树遍历，也不碰 150ms 页面缓存。
-    NSString *localized = LocalizedText(text);
-    if (localized == text || [localized isEqualToString:text]) return text;
-    return IsOnTargetView(view) ? localized : text;
+    return IsOnTargetView(view) ? LocalizedText(text) : text;
 }
 
 // 属性串里带附件（图标/徽标/缩略图）时整串不碰：替换正文会把附件一起抹掉，表现就是该行空白。
