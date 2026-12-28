@@ -1,5 +1,8 @@
 name: Build Batman
 
+env:
+  THEOS: ${{ github.workspace }}/theos
+
 on:
   push:
     branches: [main, master]
@@ -13,41 +16,56 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-
+    name: Build (intel, 免 brew)
+    runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: 安装工具链
+      - name: Setup Environment
         run: |
-          brew install ldid dpkg xz
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
 
-      - name: 准备 Theos
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS SDK (iPhoneOS 16.5)
         run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          # 只取 16.5 这一个 SDK，避免整仓几百 MB
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
-          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
-          mkdir -p "$HOME/theos/sdks"
-          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
-          ls "$HOME/theos/sdks"
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            echo "iPhoneOS16.5.sdk already present"
+            exit 0
+          fi
+          SDK_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SDK_STAGE"' EXIT
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+          git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          ls -1 "$THEOS/sdks"
 
+      # 原方案无 THEOS_PACKAGE_SCHEME（默认布局），保持不变；
+      # 只把签名从 ldid 换成系统 codesign、打包从 dpkg-deb 换成 pack-deb.sh
       - name: 编译
         run: |
-          make clean || true
-          make package FINALPACKAGE=1
+          set -euo pipefail
+          make clean TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make all FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make stage FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
 
       - name: 规范签名（ad-hoc，重建签名区）
         run: |
           DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
           # Theos 出的 dylib 里 LC_CODE_SIGNATURE 常带大块预留填充（实测 18768 字节，
-          # 实际 superblob 不到 1KB）。ldid -S 会整段重建，压到 1KB 以内。
-          ldid -S "$DYLIB"
+          # 实际 superblob 不到 1KB）。原来用 ldid -S 整段重建，现改系统 codesign
+          # ad-hoc SHA256 同样整段重建，identifier 回归 Batman.dylib。
+          codesign -f -s - --digest-algorithm sha256 -i Batman.dylib "$DYLIB"
 
       - name: 校验架构与签名体积
         run: |
@@ -75,21 +93,12 @@ jobs:
           print('arm64e (new ABI) OK, signature %d bytes' % sig[1])
           PY
 
-      - name: 重打包（xz -9，root:root，Installed-Size 按实际值）
+      # 免 dpkg-deb：tar(xz -9, root:root) + 手写 ar，Installed-Size 按实际值，
+      # 文件名保留原来的 -xz 后缀
+      - name: 打包（pack-deb.sh）
         run: |
-          DEB=$(ls packages/*.deb | head -1)
-          INSTALLED=$(du -sk .theos/_ | awk '{print $1}')
-          CONTROL=.theos/_/DEBIAN/control
-          if ! grep -q '^Installed-Size:' "$CONTROL"; then
-            printf 'Installed-Size: %s\n' "$INSTALLED" >> "$CONTROL"
-          else
-            sed -i.bak "s/^Installed-Size:.*/Installed-Size: $INSTALLED/" "$CONTROL" && rm -f "$CONTROL.bak"
-          fi
-          # --root-owner-group：包内文件记成 root:root，而不是 runner:staff
-          dpkg-deb --root-owner-group -Zxz -z9 -b .theos/_ "${DEB%.deb}-xz.deb"
-          rm -f "$DEB"
-          dpkg-deb -I "${DEB%.deb}-xz.deb"
-          dpkg-deb -c "${DEB%.deb}-xz.deb"
+          set -euo pipefail
+          DEB_SUFFIX=-xz sh scripts/pack-deb.sh
           ls -la packages/
 
       - name: 取出产物
