@@ -4,6 +4,6 @@ Description: 显示更多电池信息
 Maintainer: daniel
 Author: daniel
 Section: Tweaks
-Depends: mobilesubstrate, firmware (>= 15.0)
+Depends: mobilesubstrate
 Architecture: iphoneos-arm64e
-Version: 0.0.2-5
+Version: 0.0.2-4
