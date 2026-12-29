@@ -303,23 +303,53 @@ static void TranslateAlertIfNeeded(UIViewController *presentingVC, id alert)
     } @catch (NSException *e) {}
 }
 
+// hook 校验：类/方法/原 IMP/类型编码任一不符就跳过该钩子，不盲目替换；
+// 方法若继承自父类（如 UIBarButtonItem.setTitle: 来自 UIBarItem），先在本类
+// 加一层同 IMP 的 override 再替换，避免污染父类与兄弟子类。
+static BOOL BMMethodBelongsToClass(Class cls, SEL sel)
+{
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(list[i]) == sel) { found = YES; break; }
+    }
+    free(list);
+    return found;
+}
+
+static void BMHookMethod(Class cls, SEL sel, IMP (^makeReplacement)(IMP original))
+{
+    if (!cls || !sel || !makeReplacement) return;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    const char *encoding = method_getTypeEncoding(method);
+    if (!original || !encoding || !*encoding) return;
+    if (!BMMethodBelongsToClass(cls, sel)) {
+        if (!class_addMethod(cls, sel, original, encoding)) return;
+        method = class_getInstanceMethod(cls, sel);
+        if (!method || !BMMethodBelongsToClass(cls, sel)) return;
+        if (method_getImplementation(method) != original) return;
+    }
+    IMP replacement = makeReplacement(original);
+    if (!replacement || replacement == original) return;
+    method_setImplementation(method, replacement);
+}
+
 void BML10nInstallHooks(void)
 {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     @try {
-        // UILabel.text
-        Method setText = class_getInstanceMethod(gLabelClass, @selector(setText:));
-        if (setText) {
-            IMP original = method_getImplementation(setText);
-            method_setImplementation(setText, imp_implementationWithBlock(^(id self, NSString *text) {
+        BMHookMethod(gLabelClass, @selector(setText:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, NSString *text) {
                 ((void (*)(id, SEL, NSString *))original)(self, @selector(setText:), LocalizedTextForView(self, text));
-            }));
-        }
+            });
+        });
 
-        // UILabel.attributedText（保留原有属性，只替换纯文本内容）
-        Method setAttributedText = class_getInstanceMethod(gLabelClass, @selector(setAttributedText:));
-        if (setAttributedText) {
-            IMP original = method_getImplementation(setAttributedText);
-            method_setImplementation(setAttributedText, imp_implementationWithBlock(^(id self, NSAttributedString *attributed) {
+        BMHookMethod(gLabelClass, @selector(setAttributedText:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, NSAttributedString *attributed) {
                 // 带附件的属性串整串跳过，避免替换正文把图标/徽标抹掉导致该行空白。
                 if (HasAttachment(attributed)) {
                     ((void (*)(id, SEL, id))original)(self, @selector(setAttributedText:), attributed);
@@ -334,45 +364,34 @@ void BML10nInstallHooks(void)
                     return;
                 }
                 ((void (*)(id, SEL, id))original)(self, @selector(setAttributedText:), attributed);
-            }));
-        }
+            });
+        });
 
-        // UIButton 标题
-        Method setTitleForState = class_getInstanceMethod(gButtonClass, @selector(setTitle:forState:));
-        if (setTitleForState) {
-            IMP original = method_getImplementation(setTitleForState);
-            method_setImplementation(setTitleForState, imp_implementationWithBlock(^(id self, NSString *title, NSUInteger state) {
+        BMHookMethod(gButtonClass, @selector(setTitle:forState:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, NSString *title, NSUInteger state) {
                 ((void (*)(id, SEL, NSString *, NSUInteger))original)(self, @selector(setTitle:forState:), LocalizedTextForView(self, title), state);
-            }));
-        }
+            });
+        });
 
-        // 导航栏按钮标题
-        Method setBarItemTitle = class_getInstanceMethod(gBarItemClass, @selector(setTitle:));
-        if (setBarItemTitle) {
-            IMP original = method_getImplementation(setBarItemTitle);
-            method_setImplementation(setBarItemTitle, imp_implementationWithBlock(^(id self, NSString *title) {
+        BMHookMethod(gBarItemClass, @selector(setTitle:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, NSString *title) {
                 ((void (*)(id, SEL, NSString *))original)(self, @selector(setTitle:), LocalizedTextForView(self, title));
-            }));
-        }
+            });
+        });
 
-        // 弹窗
-        Method present = class_getInstanceMethod(gViewControllerClass, @selector(presentViewController:animated:completion:));
-        if (present) {
-            IMP original = method_getImplementation(present);
-            method_setImplementation(present, imp_implementationWithBlock(^(id self, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+        BMHookMethod(gViewControllerClass, @selector(presentViewController:animated:completion:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, UIViewController *vc, BOOL animated, void (^completion)(void)) {
                 @try { TranslateAlertIfNeeded(self, vc); } @catch (NSException *e) {}
                 ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))original)(self, @selector(presentViewController:animated:completion:), vc, animated, completion);
-            }));
-        }
+            });
+        });
 
-        // 页面出现后补扫
-        Method viewDidAppear = class_getInstanceMethod(gViewControllerClass, @selector(viewDidAppear:));
-        if (viewDidAppear) {
-            IMP original = method_getImplementation(viewDidAppear);
-            method_setImplementation(viewDidAppear, imp_implementationWithBlock(^(id self, BOOL animated) {
+        BMHookMethod(gViewControllerClass, @selector(viewDidAppear:), ^IMP(IMP original) {
+            return imp_implementationWithBlock(^(id self, BOOL animated) {
                 ((void (*)(id, SEL, BOOL))original)(self, @selector(viewDidAppear:), animated);
                 @try { RescanTargetController(self); } @catch (NSException *e) {}
-            }));
-        }
+            });
+        });
     } @catch (NSException *e) {}
+    });
 }
