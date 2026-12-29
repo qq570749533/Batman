@@ -53,7 +53,7 @@ jobs:
       - name: 组装 staging 并重签
         run: |
           set -euo pipefail
-          DYLIB=$(find .theos/obj -name 'Batman.dylib' | head -1)
+          DYLIB=$(find .theos/obj -name 'Batman.dylib' -not -path '*.dSYM/*' | head -1)
           [ -n "$DYLIB" ]
           echo "DYLIB=$DYLIB"
           lipo -info "$DYLIB"
@@ -82,10 +82,17 @@ jobs:
           assert members['debian-binary'].strip()==b'2.0'
           ctl=tarfile.open(fileobj=io.BytesIO(members['control.tar.xz'])).extractfile('./control').read().decode()
           print(ctl)
-          assert 'Version: 0.0.2-5' in ctl and 'iphoneos-arm64e' in ctl
+          assert 'Version: 0.0.2-6' in ctl and 'iphoneos-arm64e' in ctl
           names=tarfile.open(fileobj=io.BytesIO(members['data.tar.xz'])).getnames()
           print(names)
           assert any(n.endswith('Batman.dylib') for n in names)
+          dt=tarfile.open(fileobj=io.BytesIO(members['data.tar.xz']))
+          dylib=dt.extractfile([n for n in names if n.endswith('Batman.dylib')][0]).read()
+          import struct
+          filetype=struct.unpack('<I', dylib[12:16])[0]
+          print('dylib filetype', filetype, 'size', len(dylib))
+          assert filetype==6, 'dylib is not MH_DYLIB (dSYM packaged?)'
+          assert b'BatteryUIController' in dylib
           assert any(n.endswith('Batman.plist') for n in names)
           assert not any('var/jb' in n for n in names)
           print('deb OK')
