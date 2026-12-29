@@ -2,98 +2,97 @@ name: Build Batman
 
 on:
   push:
-    branches: [main, master]
-  pull_request:
+    branches: [main]
   workflow_dispatch:
 
-# 同一分支连续推送时取消上一轮，避免排队堆积
+permissions:
+  contents: read
+
 concurrency:
-  group: batman-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  THEOS: ${{ github.workspace }}/theos
 
 jobs:
   build:
-    runs-on: macos-latest
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-
+    name: Build (intel, 免 brew)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: 安装工具链
+      - name: Setup Environment
         run: |
-          brew install ldid dpkg xz
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
-
-      - name: 准备 Theos
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+      - name: Install iOS SDK (iPhoneOS 16.5)
         run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          # 只取 16.5 这一个 SDK，避免整仓几百 MB
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
-          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
-          mkdir -p "$HOME/theos/sdks"
-          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
-          ls "$HOME/theos/sdks"
-
-      - name: 编译
-        run: |
-          make clean || true
-          make package FINALPACKAGE=1
-
-      - name: 规范签名（ad-hoc，重建签名区）
-        run: |
-          DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
-          # Theos 出的 dylib 里 LC_CODE_SIGNATURE 常带大块预留填充（实测 18768 字节，
-          # 实际 superblob 不到 1KB）。ldid -S 会整段重建，压到 1KB 以内。
-          ldid -S "$DYLIB"
-
-      - name: 校验架构与签名体积
-        run: |
-          DYLIB=.theos/_/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
-          python3 - "$DYLIB" <<'PY'
-          import struct, sys
-          path = sys.argv[1]
-          d = open(path, 'rb').read()
-          magic, cputype, cpusubtype = struct.unpack('<Iii', d[:12])
-          ncmds = struct.unpack('<I', d[16:20])[0]
-          print('magic 0x%x cputype 0x%x cpusubtype 0x%08x size %d'
-                % (magic, cputype & 0xffffffff, cpusubtype & 0xffffffff, len(d)))
-          assert cputype & 0xffffffff == 0x100000c, 'not arm64e'
-          assert cpusubtype & 0xffffffff == 0x80000002, 'not new arm64e ABI'
-
-          off, sig = 32, None
-          for _ in range(ncmds):
-              cmd, size = struct.unpack('<II', d[off:off + 8])
-              if cmd == 0x1d:
-                  sig = struct.unpack('<II', d[off + 8:off + 16])
-              off += size
-          assert sig, 'missing LC_CODE_SIGNATURE'
-          # 签名区过大通常意味着打包时塞了无效填充
-          assert sig[1] < 4096, 'signature bloat: %d bytes' % sig[1]
-          print('arm64e (new ABI) OK, signature %d bytes' % sig[1])
-          PY
-
-      - name: 重打包（xz -9，root:root，Installed-Size 按实际值）
-        run: |
-          DEB=$(ls packages/*.deb | head -1)
-          INSTALLED=$(du -sk .theos/_ | awk '{print $1}')
-          CONTROL=.theos/_/DEBIAN/control
-          if ! grep -q '^Installed-Size:' "$CONTROL"; then
-            printf 'Installed-Size: %s\n' "$INSTALLED" >> "$CONTROL"
-          else
-            sed -i.bak "s/^Installed-Size:.*/Installed-Size: $INSTALLED/" "$CONTROL" && rm -f "$CONTROL.bak"
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            SDK_STAGE="$(mktemp -d)"
+            trap 'rm -rf "$SDK_STAGE"' EXIT
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+            git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+            cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
           fi
-          # --root-owner-group：包内文件记成 root:root，而不是 runner:staff
-          dpkg-deb --root-owner-group -Zxz -z9 -b .theos/_ "${DEB%.deb}-xz.deb"
-          rm -f "$DEB"
-          dpkg-deb -I "${DEB%.deb}-xz.deb"
-          dpkg-deb -c "${DEB%.deb}-xz.deb"
+          ls -1 "$THEOS/sdks"
+      - name: 编译（codesign 代 ldid）
+        run: |
+          set -euo pipefail
+          make clean FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -" || true
+          make -j"$(sysctl -n hw.ncpu)" FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+      - name: 组装 staging 并重签
+        run: |
+          set -euo pipefail
+          DYLIB=$(find .theos/obj -name 'Batman.dylib' | head -1)
+          [ -n "$DYLIB" ]
+          echo "DYLIB=$DYLIB"
+          lipo -info "$DYLIB"
+          mkdir -p build_pkg/Library/MobileSubstrate/DynamicLibraries
+          cp "$DYLIB" build_pkg/Library/MobileSubstrate/DynamicLibraries/
+          cp Batman.plist build_pkg/Library/MobileSubstrate/DynamicLibraries/
+          codesign -f -s - --digest-algorithm sha256 -i Batman.dylib build_pkg/Library/MobileSubstrate/DynamicLibraries/Batman.dylib
+          codesign -dv --verbose=2 build_pkg/Library/MobileSubstrate/DynamicLibraries/Batman.dylib 2>&1 | head -12
+      - name: 组装 deb（免 brew/dpkg，pack-deb.sh）
+        run: STAGE_DIR=build_pkg sh scripts/pack-deb.sh
+      - name: 解包复验
+        run: |
+          set -euo pipefail
+          DEB=$(ls packages/*.deb | head -1)
+          echo "DEB=$DEB"
           ls -la packages/
-
-      - name: 取出产物
+          python3 - "$DEB" <<'PY'
+          import sys, tarfile, io
+          data=open(sys.argv[1],'rb').read()
+          assert data[:8]==b'!<arch>\n', 'bad ar magic'
+          off=8; members={}
+          while off+60<=len(data):
+              hdr=data[off:off+60]; name=hdr[:16].decode().strip(); size=int(hdr[48:58])
+              members[name]=data[off+60:off+60+size]; off+=60+size+(size%2)
+          print('members',list(members))
+          assert members['debian-binary'].strip()==b'2.0'
+          ctl=tarfile.open(fileobj=io.BytesIO(members['control.tar.xz'])).extractfile('./control').read().decode()
+          print(ctl)
+          assert 'Version: 0.0.2-5' in ctl and 'iphoneos-arm64e' in ctl
+          names=tarfile.open(fileobj=io.BytesIO(members['data.tar.xz'])).getnames()
+          print(names)
+          assert any(n.endswith('Batman.dylib') for n in names)
+          assert any(n.endswith('Batman.plist') for n in names)
+          assert not any('var/jb' in n for n in names)
+          print('deb OK')
+          PY
+      - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: batman-deb
+          name: Batman-deb
           path: packages/*.deb
+          if-no-files-found: error

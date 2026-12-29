@@ -10,14 +10,9 @@
 
 static const char *kBundleLoadedObserver = "BatmanBundleLoadedObserver";
 
-static void OnBatteryUsageBundleLoaded(CFNotificationCenterRef center,
-                                       void *observer,
-                                       CFStringRef name,
-                                       const void *object,
-                                       CFDictionaryRef userInfo)
+static void TryInstallUnlock(void)
 {
     if (objc_getClass("BatteryUIController") == nil) return;
-
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         BMUnlockInstallHooks();
@@ -26,6 +21,15 @@ static void OnBatteryUsageBundleLoaded(CFNotificationCenterRef center,
                                            (__bridge CFStringRef)NSBundleDidLoadNotification,
                                            NULL);
     });
+}
+
+static void OnBatteryUsageBundleLoaded(CFNotificationCenterRef center,
+                                       void *observer,
+                                       CFStringRef name,
+                                       const void *object,
+                                       CFDictionaryRef userInfo)
+{
+    TryInstallUnlock();
 }
 
 __attribute__((constructor))
@@ -42,6 +46,8 @@ static void BatmanInitialize(void)
                                         (__bridge CFStringRef)NSBundleDidLoadNotification,
                                         (__bridge CFBundleRef)batteryUsageBundle,
                                         CFNotificationSuspensionBehaviorCoalesce);
+        // 注入晚于 BatteryUsageUI 加载时通知不再触发：已加载则立即装
+        TryInstallUnlock();
 
         @try {
             BML10nInstallHooks();

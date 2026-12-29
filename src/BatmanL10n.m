@@ -64,15 +64,19 @@ static NSString *Trimmed(NSString *s)
 
 static NSString *LocalizedText(NSString *s)
 {
-    if (![s isKindOfClass:[NSString class]] || s.length == 0) return s;
+    if (![s isKindOfClass:[NSString class]] || s.length == 0 || s.length > 64) return s;
 
-    NSString *trimmed = Trimmed(s);
-    NSString *hit = ZhMap()[trimmed];
+    NSString *hit = ZhMap()[s];
     if (hit) return hit;
+    unichar first = [s characterAtIndex:0], last = [s characterAtIndex:s.length - 1];
+    if (first == ' ' || first == '\t' || first == '\n' || last == ' ' || last == '\t' || last == '\n') {
+        hit = ZhMap()[Trimmed(s)];
+        if (hit) return hit;
+    }
 
     // 形如 “23% of Battery”：保留百分比，只把 “of Battery” 译作 “的电量”
-    if ([trimmed containsString:@"of Battery"]) {
-        return [trimmed stringByReplacingOccurrencesOfString:@"of Battery" withString:@"的电量"];
+    if ([s containsString:@"of Battery"]) {
+        return [s stringByReplacingOccurrencesOfString:@"of Battery" withString:@"的电量"];
     }
     return s;
 }
@@ -113,37 +117,27 @@ static UIViewController *OwningViewController(id view)
     return nil;
 }
 
-// 收集窗口层级内全部控制器（弹窗、子控制器、导航栈顶与可见控制器）
-static void CollectViewControllers(id vc, NSMutableSet *out)
+// 当前真正可见的控制器：只沿 presented / visible / top / selected 下钻，
+// 不收集导航全栈——电池页压在栈底时其他页的同名文案不再被误译。
+static UIViewController *BMVisibleViewController(UIViewController *vc)
 {
-    if (!vc) return;
     @try {
-        if (!(gViewControllerClass && [vc isKindOfClass:gViewControllerClass])) return;
-        if ([out containsObject:vc]) return;
-        [out addObject:vc];
-
-        if ([vc respondsToSelector:@selector(presentedViewController)]) {
-            CollectViewControllers([vc presentedViewController], out);
-        }
-        if ([vc respondsToSelector:@selector(childViewControllers)]) {
-            for (id child in [vc childViewControllers]) CollectViewControllers(child, out);
-        }
-        if ([vc respondsToSelector:@selector(viewControllers)]) {
-            for (id child in [vc viewControllers]) CollectViewControllers(child, out);
-        }
-        if ([vc respondsToSelector:@selector(topViewController)]) {
-            CollectViewControllers([vc topViewController], out);
-        }
-        if ([vc respondsToSelector:@selector(visibleViewController)]) {
-            CollectViewControllers([vc visibleViewController], out);
+        for (int depth = 0; vc && depth < 16; depth++) {
+            if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+            UIViewController *next = nil;
+            if ([vc respondsToSelector:@selector(visibleViewController)])
+                next = [(UINavigationController *)vc visibleViewController];
+            if (!next && [vc respondsToSelector:@selector(selectedViewController)])
+                next = [(UITabBarController *)vc selectedViewController];
+            if (!next || next == vc) break;
+            vc = next;
         }
     } @catch (NSException *e) {}
+    return vc;
 }
 
-// 电池用量控制器当前是否在窗口层级中（电池页压在导航栈里也算）
-static BOOL BatteryUsageControllerVisible(void)
+static UIViewController *BMKeyWindowVisibleVC(void)
 {
-    if (!BMTargetLoaded()) return NO;
     @try {
         UIApplication *app = [UIApplication sharedApplication];
         UIWindow *window = nil;
@@ -151,46 +145,39 @@ static BOOL BatteryUsageControllerVisible(void)
             if (candidate.isKeyWindow) { window = candidate; break; }
         }
         if (!window) window = app.keyWindow;
-        if (!window) return NO;
-
-        NSMutableSet *controllers = [NSMutableSet set];
-        CollectViewControllers(window.rootViewController, controllers);
-        for (UIViewController *vc in controllers) {
-            if (ClassIsBatteryUsageController(NSStringFromClass([vc class]))) return YES;
-        }
+        return window ? BMVisibleViewController(window.rootViewController) : nil;
     } @catch (NSException *e) {}
-    return NO;
+    return nil;
 }
 
-static BOOL IsOnTargetViewUncached(id view)
+// 电池页是否为当前可见页（150ms 缓存只缓存这一全局结论，不再套用到每个 view）
+static BOOL BatteryUsageControllerVisible(void)
 {
     if (!BMTargetLoaded()) return NO;
-    return IsInBatteryUsageChain(OwningViewController(view)) || BatteryUsageControllerVisible();
-}
-
-// setText: 是 UIKit 里最热的写入路径之一，每次调用都遍历窗口控制器树会拖慢列表滚动。
-// 这里把"当前是否在电池用量页"缓存 150ms：页面切换的感知延迟远小于这个间隔，
-// 而滚动过程中成千上万次 setText 只付出一次遍历的代价。
-static BOOL IsOnTargetView(id view)
-{
     static BOOL cachedAnswer;
     static CFAbsoluteTime cachedAt;
     static BOOL refreshing;
-
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - cachedAt < 0.15) return cachedAnswer;
-    if (refreshing) return cachedAnswer;   // 遍历过程中被重入，先返回上一次结论
-
+    if (refreshing) return cachedAnswer;
     refreshing = YES;
-    cachedAnswer = IsOnTargetViewUncached(view);
+    cachedAnswer = IsInBatteryUsageChain(BMKeyWindowVisibleVC());
     cachedAt = CFAbsoluteTimeGetCurrent();
     refreshing = NO;
     return cachedAnswer;
 }
 
+// 文本命中前置：绝大多数 label 不在词表内，零 VC 遍历直接放行；
+// 命中才判页面——先 owning 链（逐 view 准确），取不到再看当前可见页。
 static NSString *LocalizedTextForView(id view, NSString *text)
 {
-    return IsOnTargetView(view) ? LocalizedText(text) : text;
+    NSString *localized = LocalizedText(text);
+    if (localized == text || [localized isEqualToString:text]) return text;
+    if (!BMTargetLoaded()) return text;
+    if ([NSThread isMainThread] &&
+        (IsInBatteryUsageChain(OwningViewController(view)) || BatteryUsageControllerVisible()))
+        return localized;
+    return text;
 }
 
 // 属性串里带附件（图标/徽标/缩略图）时整串不碰：替换正文会把附件一起抹掉，表现就是该行空白。
@@ -236,12 +223,8 @@ static void ScanVisibleWindowTrees(void)
 {
     @try {
         if (!BatteryUsageControllerVisible()) return;
-        UIApplication *app = [UIApplication sharedApplication];
-        for (UIWindow *window in app.windows) {
-            UIViewController *vc = window.rootViewController;
-            while (vc && vc.presentedViewController) vc = vc.presentedViewController;
-            if (vc && [vc respondsToSelector:@selector(view)]) ScanViewsForLocalization(vc.view);
-        }
+        UIViewController *vc = BMKeyWindowVisibleVC();
+        if (vc && [vc respondsToSelector:@selector(view)]) ScanViewsForLocalization(vc.view);
     } @catch (NSException *e) {}
 }
 
@@ -305,6 +288,8 @@ static void TranslateAlertIfNeeded(UIViewController *presentingVC, id alert)
 
 void BML10nInstallHooks(void)
 {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     @try {
         // UILabel.text
         Method setText = class_getInstanceMethod(gLabelClass, @selector(setText:));
@@ -375,4 +360,5 @@ void BML10nInstallHooks(void)
             }));
         }
     } @catch (NSException *e) {}
+    });
 }
