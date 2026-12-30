@@ -1,5 +1,17 @@
 # Batman (roothide)
 
+Batman (roothide)：解锁设置电池页详细电量统计并定向汉化（thin arm64e / RootHide）
+
+## 基本信息
+
+- 包名：`daniel.batman`
+- 当前版本：`0.0.2-6`
+- 架构：`iphoneos-arm64e`
+- 依赖：`mobilesubstrate`
+- 构建：GitHub Actions，Intel 免 brew（macos-15-intel）
+
+## 详细说明
+
 在「设置 → 电池」里显示 iOS 隐藏的详细电量统计，并把该页面文案定向汉化。
 
 - 包名：`daniel.batman`
